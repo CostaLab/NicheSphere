@@ -12,6 +12,8 @@ from matplotlib.colors import ListedColormap
 from statsmodels.stats.multitest import multipletests
 from sklearn.neighbors import NearestNeighbors
 
+from . import _accessors
+
 
 def cellCatContained(pair, cellCat):
     """Check if a cell group (niche/type/category) is contained in a cell type pair
@@ -34,45 +36,210 @@ def cellCatContained(pair, cellCat):
 
 # %%
 
-def getColocProbs(CTprobs: pd.DataFrame, spotSamples: pd.Series, spotweights: pd.Series = None) -> pd.DataFrame:
-    """Vectorized calculation of cell type pair co-localization probabilities per sample
-    (sum across spots of probabilities of each cell type pair being in the same spot)
-    
+class ColocProbs:
+    """Cell type co-localization probabilities with lazy higher-order queries.
+
+    The pairwise (order-2) matrices are computed eagerly, stored per sample, and
+    exposed as :attr:`pairwise` -- the concatenated ``cell type x cell type``
+    DataFrame returned by Nichesphere since version 1.x. Attribute access falls
+    through to that DataFrame, so a ``ColocProbs`` is a drop-in replacement for
+    the old return value (``.head()``, ``.columns``, ``reshapeColoc(...)``, ...).
+
+    Higher-order joint probabilities (trios and beyond, up to the number of cell
+    types, with repeats allowed) are produced on demand by :meth:`joint` and
+    memoized, since the full order-*k* tensor is intractable to materialize.
+
+    The per-spot probabilities needed for lazy queries are held in memory only.
+    When built from an AnnData/MuData, a *serializable* summary -- the pairwise
+    matrix plus the parameters needed to rebuild the object -- is written to
+    ``.uns[uns_key]`` (see :meth:`from_anndata`).
+    """
+
+    def __init__(self, pairwise, props, samples, weights=None, params=None):
+        self.pairwise = pairwise
+        self._props = props
+        self._samples = samples.reindex(props.index)
+        self._weights = None if weights is None else weights.reindex(props.index)
+        self._col_pos = {c: i for i, c in enumerate(props.columns)}
+        self.params = params or {}
+        self._cache = {}
+
+    def __getattr__(self, name):
+        # Delegate unknown attributes to the pairwise DataFrame (backward compat).
+        # Only reached when normal lookup fails; guard against partial init.
+        try:
+            pairwise = object.__getattribute__(self, "pairwise")
+        except AttributeError:
+            raise AttributeError(name)
+        return getattr(pairwise, name)
+
+    def __getitem__(self, key):
+        return self.pairwise[key]
+
+    def __len__(self):
+        return len(self.pairwise)
+
+    def __repr__(self):
+        return (
+            f"ColocProbs(cell_types={len(self._col_pos)}, "
+            f"samples={self._samples.nunique()}, cached_queries={len(self._cache)})"
+        )
+
+    def joint(self, cell_types, sample=None):
+        """Joint co-localization probability of a set of cell types.
+
+        Computes ``mean_spots(prod_j P(cell_type_j in spot))`` per sample (weighted
+        when spot weights were provided). The order is the number of entries in
+        *cell_types*; repeated entries raise the corresponding probability to that
+        power (e.g. ``("A", "A", "B")`` contributes ``P(A)**2 * P(B)``).
+
+        Parameters
+        ----------
+        cell_types : sequence of str
+            Cell types to co-localize. Order is irrelevant; repeats are allowed.
+        sample : str or None, default None
+            If given, return the scalar probability for that sample; otherwise a
+            Series over all samples.
+
+        Returns
+        -------
+        float or pd.Series
+        """
+        key = tuple(sorted(cell_types))
+        try:
+            cols = [self._col_pos[c] for c in key]
+        except KeyError as exc:
+            raise KeyError(f"unknown cell type {exc.args[0]!r}") from None
+
+        if sample is not None:
+            return self._joint_one(key, cols, sample)
+        return pd.Series(
+            {s: self._joint_one(key, cols, s) for s in self._samples.unique()},
+            name="-".join(key),
+        )
+
+    def _joint_one(self, key, cols, sample):
+        cache_key = (sample, key)
+        if cache_key not in self._cache:
+            mask = (self._samples == sample).values
+            prod = self._props.values[mask][:, cols].prod(axis=1)
+            if self._weights is None:
+                value = prod.mean() if prod.size else float("nan")
+            else:
+                w = self._weights.values[mask]
+                value = (prod * w).sum() / w.sum()
+            self._cache[cache_key] = float(value)
+        return self._cache[cache_key]
+
+    @classmethod
+    def from_anndata(cls, data, obsm_key="ct_props", modality=None, uns_key="coloc"):
+        """Rebuild a :class:`ColocProbs` from an AnnData/MuData written by
+        :func:`getColocProbs` (reads ``.uns[uns_key]`` for the pairwise matrix and
+        the stored parameters, and ``.obsm``/``.obs`` for the per-spot data)."""
+        adata = _accessors.resolve_adata(data, modality)
+        stored = adata.uns[uns_key]
+        params = dict(stored["params"])
+        props = _accessors.get_ct_props(data, obsm_key, modality)
+        sample_key = params.get("sample_key")
+        weights_key = params.get("weights_key")
+        samples = (
+            _accessors.get_obs_series(data, sample_key, modality)
+            if sample_key is not None
+            else pd.Series("all", index=props.index)
+        )
+        weights = (
+            _accessors.get_obs_series(data, weights_key, modality)
+            if weights_key is not None
+            else None
+        )
+        return cls(stored["pairwise"], props, samples, weights, params)
+
+
+def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
+                  obsm_key="ct_props", sample_key=None, weights_key=None,
+                  modality=None, store=True, uns_key="coloc") -> ColocProbs:
+    """Cell type pair co-localization probabilities per sample.
+
+    For each sample the pairwise matrix is ``mean_spots(P(ct_i) * P(ct_j))`` over
+    that sample's spots (weighted when spot weights are given).
+
+    Accepts either plain pandas inputs (as before) or scverse objects:
+
+    * **pandas mode** -- ``CTprobs`` a ``spots x cell_types`` DataFrame and
+      ``spotSamples`` a Series of sample labels indexed by spot id.
+    * **scverse mode** -- ``CTprobs`` an AnnData or MuData; probabilities are read
+      from ``.obsm[obsm_key]`` and sample labels from ``.obs[sample_key]`` (use
+      ``modality`` to select a MuData modality). A serializable summary is written
+      to ``.obsm``'s AnnData ``.uns[uns_key]`` unless ``store=False``.
+
     Parameters
     ----------
-    CTprobs : pd.DataFrame
-        Dataframe of cell type probabilities per spot
-    spotSamples : pd.Series
-        Series indicating the sample to which each spot belongs, with spot ids as index.
-    spotweights : pd.Series (default: None)
-        Series of weights per spot with spot ids as index.
+    CTprobs : pd.DataFrame, AnnData or MuData
+        Per-spot cell type probabilities, or an object carrying them in ``.obsm``.
+    spotSamples : pd.Series, optional
+        Sample label per spot (pandas mode). If omitted and no ``sample_key`` is
+        given, all spots are treated as one sample.
+    spotweights : pd.Series, optional
+        Per-spot weights (pandas mode), e.g. estimated cell counts per spot.
+    obsm_key : str, default "ct_props"
+        ``.obsm`` key holding the probability DataFrame (scverse mode).
+    sample_key, weights_key : str, optional
+        ``.obs`` columns giving sample labels and spot weights (scverse mode).
+    modality : str, optional
+        MuData modality to read from.
+    store : bool, default True
+        In scverse mode, write the pairwise matrix and rebuild parameters to
+        ``.uns[uns_key]``.
+    uns_key : str, default "coloc"
+        Destination key in ``.uns``.
 
     Returns
     -------
-    CTcolocalizationP : pd.DataFrame
-        concatenated dataframes of cell type pairs co-localization probabilities per sample
+    ColocProbs
+        Carries the eager pairwise matrix (:attr:`ColocProbs.pairwise`, also
+        reachable directly by attribute delegation) and the lazy
+        :meth:`ColocProbs.joint` accessor for higher-order probabilities.
     """
+    props = _accessors.get_ct_props(CTprobs, obsm_key, modality)
+
+    if spotSamples is not None:
+        samples = spotSamples
+    elif sample_key is not None:
+        samples = _accessors.get_obs_series(CTprobs, sample_key, modality)
+    else:
+        samples = pd.Series("all", index=props.index)
+    samples = samples.reindex(props.index)
+
+    if spotweights is not None:
+        weights = spotweights
+    elif weights_key is not None:
+        weights = _accessors.get_obs_series(CTprobs, weights_key, modality)
+    else:
+        weights = None
+
     results = []
-    for smple, group in CTprobs.groupby(spotSamples):
-        n_spots = len(group)
-        if n_spots == 0:
+    for smple, group in props.groupby(samples):
+        if len(group) == 0:
             continue
-
-        if spotweights is None:
-            # Matrix multiplication: (CellTypes x Spots) @ (Spots x CellTypes) / n_spots
-            coloc_mat = (group.T.values @ group.values) / n_spots
+        if weights is None:
+            # (CellTypes x Spots) @ (Spots x CellTypes) / n_spots
+            coloc_mat = (group.T.values @ group.values) / len(group)
         else:
-            # align weights to this group's spots, same order
-            w = spotweights.loc[group.index].values
-            w_sum = w.sum()
-            # weight the rows once, then matmul: sum_i w_i * ct_i * col_i
-            coloc_mat = (group.T.values @ (group.values * w[:, None])) / w_sum
-
+            w = weights.loc[group.index].values
+            coloc_mat = (group.T.values @ (group.values * w[:, None])) / w.sum()
         df_smple = pd.DataFrame(coloc_mat, index=group.columns, columns=group.columns)
         df_smple["sample"] = smple
         results.append(df_smple)
+    pairwise = pd.concat(results, axis=0) if results else pd.DataFrame()
 
-    return pd.concat(results, axis=0) if results else pd.DataFrame()
+    params = {"obsm_key": obsm_key, "sample_key": sample_key, "weights_key": weights_key}
+    if store and _accessors.is_scverse(CTprobs):
+        _accessors.resolve_adata(CTprobs, modality).uns[uns_key] = {
+            "pairwise": pairwise,
+            "params": params,
+        }
+
+    return ColocProbs(pairwise, props, samples, weights, params)
 
 # %%
 

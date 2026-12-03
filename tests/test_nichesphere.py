@@ -145,8 +145,9 @@ class TestImport:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestGetColocProbs:
-    def test_returns_dataframe(self, coloc_probs):
-        assert isinstance(coloc_probs, pd.DataFrame)
+    def test_returns_colocprobs(self, coloc_probs):
+        assert isinstance(coloc_probs, coloc.ColocProbs)
+        assert isinstance(coloc_probs.pairwise, pd.DataFrame)
 
     def test_has_sample_column(self, coloc_probs):
         assert "sample" in coloc_probs.columns
@@ -220,6 +221,104 @@ class TestDiffColocTest:
         )
         pvals = result["p-value"].astype(float)
         assert (pvals >= 0).all() and (pvals <= 1).all()
+
+
+class TestColocProbsObject:
+    """Lazy higher-order queries and DataFrame drop-in behavior."""
+
+    def test_behaves_like_dataframe(self, coloc_probs):
+        # Attribute, item and len delegation to the pairwise matrix.
+        assert list(coloc_probs.columns) == list(coloc_probs.pairwise.columns)
+        assert coloc_probs[CELL_TYPES].shape[1] == N_CTS
+        assert len(coloc_probs) == len(coloc_probs.pairwise)
+        # Drop-in for reshapeColoc without unwrapping.
+        assert isinstance(coloc.reshapeColoc(coloc_probs, complete=1), pd.DataFrame)
+
+    def test_joint_order2_matches_pairwise(self, coloc_probs):
+        pw = coloc_probs.pairwise
+        s = pw["sample"].unique()[0]
+        block = pw[pw["sample"] == s]
+        expected = block.loc["CM", "Fib"]
+        assert np.isclose(coloc_probs.joint(["CM", "Fib"], sample=s), expected)
+        # Order of arguments is irrelevant.
+        assert np.isclose(
+            coloc_probs.joint(["Fib", "CM"], sample=s),
+            coloc_probs.joint(["CM", "Fib"], sample=s),
+        )
+
+    def test_joint_all_samples_is_series(self, coloc_probs, spot_samples):
+        out = coloc_probs.joint(["CM", "Fib", "Mac"])
+        assert isinstance(out, pd.Series)
+        assert set(out.index) == set(spot_samples.unique())
+
+    def test_joint_repeats_raise_to_power(self, coloc_probs, ct_props, spot_samples):
+        s = "ctrl_1"
+        mask = spot_samples == s
+        manual = (ct_props.loc[mask, "CM"] ** 2 * ct_props.loc[mask, "Fib"]).mean()
+        assert np.isclose(coloc_probs.joint(["CM", "CM", "Fib"], sample=s), manual)
+
+    def test_joint_unknown_cell_type(self, coloc_probs):
+        with pytest.raises(KeyError):
+            coloc_probs.joint(["CM", "Nope"], sample="ctrl_1")
+
+    def test_weighted_joint(self, ct_props, spot_samples):
+        rng = np.random.default_rng(3)
+        w = pd.Series(rng.uniform(0.5, 2, len(ct_props)), index=ct_props.index)
+        cp = coloc.getColocProbs(CTprobs=ct_props, spotSamples=spot_samples, spotweights=w)
+        s = "exp_1"
+        mask = spot_samples == s
+        prod = ct_props.loc[mask, "CM"] * ct_props.loc[mask, "Mac"]
+        expected = (prod * w[mask]).sum() / w[mask].sum()
+        assert np.isclose(cp.joint(["CM", "Mac"], sample=s), expected)
+
+
+class TestGetColocProbsScverse:
+    """AnnData/MuData input, equivalence with the pandas path, and .uns storage."""
+
+    def _anndata(self, ct_props, spot_samples):
+        anndata = pytest.importorskip("anndata")
+        adata = anndata.AnnData(
+            np.zeros((len(ct_props), 2)),
+            obs=pd.DataFrame({"patient": spot_samples.values}, index=ct_props.index),
+        )
+        adata.obsm["ct_props"] = ct_props
+        return adata
+
+    def test_anndata_matches_pandas(self, ct_props, spot_samples, coloc_probs):
+        adata = self._anndata(ct_props, spot_samples)
+        cp = coloc.getColocProbs(adata, sample_key="patient")
+        assert np.allclose(
+            cp.pairwise[CELL_TYPES].values, coloc_probs.pairwise[CELL_TYPES].values
+        )
+
+    def test_stores_serializable_uns(self, ct_props, spot_samples):
+        adata = self._anndata(ct_props, spot_samples)
+        coloc.getColocProbs(adata, sample_key="patient")
+        stored = adata.uns["coloc"]
+        assert isinstance(stored["pairwise"], pd.DataFrame)
+        assert stored["params"]["sample_key"] == "patient"
+
+    def test_store_false_skips_uns(self, ct_props, spot_samples):
+        adata = self._anndata(ct_props, spot_samples)
+        coloc.getColocProbs(adata, sample_key="patient", store=False)
+        assert "coloc" not in adata.uns
+
+    def test_from_anndata_roundtrip(self, ct_props, spot_samples):
+        adata = self._anndata(ct_props, spot_samples)
+        cp = coloc.getColocProbs(adata, sample_key="patient")
+        rebuilt = coloc.ColocProbs.from_anndata(adata)
+        assert np.isclose(
+            rebuilt.joint(["CM", "EC"], sample="ctrl_1"),
+            cp.joint(["CM", "EC"], sample="ctrl_1"),
+        )
+
+    def test_mudata_modality(self, ct_props, spot_samples):
+        mudata = pytest.importorskip("mudata")
+        adata = self._anndata(ct_props, spot_samples)
+        mdata = mudata.MuData({"visium": adata})
+        cp = coloc.getColocProbs(mdata, sample_key="patient", modality="visium")
+        assert "coloc" in mdata["visium"].uns
+        assert cp.pairwise.shape[0] == N_CTS * spot_samples.nunique()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

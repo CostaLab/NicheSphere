@@ -1,4 +1,6 @@
 # %%
+import warnings
+
 import pandas as pd
 import numpy as np
 import scipy
@@ -55,12 +57,16 @@ class ColocProbs:
     ``.uns[uns_key]`` (see :meth:`from_anndata`).
     """
 
-    def __init__(self, pairwise, props, samples, weights=None, params=None):
+    def __init__(self, pairwise, props, samples, weights=None, params=None,
+                 lazy=True):
         self.pairwise = pairwise
-        self._props = props
+        # Derive the small lookups from props at construction time, then keep the
+        # (spots x cell_types) matrix only when lazy higher-order queries are
+        # wanted -- it is the dominant memory cost.
         self._samples = samples.reindex(props.index)
         self._weights = None if weights is None else weights.reindex(props.index)
         self._col_pos = {c: i for i, c in enumerate(props.columns)}
+        self._props = props if lazy else None
         self.params = params or {}
         self._cache = {}
 
@@ -113,6 +119,12 @@ class ColocProbs:
         -------
         float or pd.Series
         """
+        if self._props is None:
+            raise RuntimeError(
+                "Higher-order joint queries need the per-spot probabilities, "
+                "which were dropped because getColocProbs(..., lazy=False). "
+                "Recompute with lazy=True (the default)."
+            )
         key = tuple(sorted(cell_types))
         try:
             cols = [self._col_pos[c] for c in key]
@@ -135,7 +147,8 @@ class ColocProbs:
                 value = prod.mean() if prod.size else float("nan")
             else:
                 w = self._weights.values[mask]
-                value = (prod * w).sum() / w.sum()
+                denom = w.sum()
+                value = (prod * w).sum() / denom if denom else float("nan")
             self._cache[cache_key] = float(value)
         return self._cache[cache_key]
 
@@ -165,7 +178,8 @@ class ColocProbs:
 
 def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
                   obsm_key="ct_props", sample_key=None, weights_key=None,
-                  modality=None, store=True, uns_key="coloc") -> ColocProbs:
+                  modality=None, store=True, uns_key="coloc",
+                  lazy=True) -> ColocProbs:
     """Cell type pair co-localization probabilities per sample.
 
     For each sample the pairwise matrix is ``mean_spots(P(ct_i) * P(ct_j))`` over
@@ -200,6 +214,11 @@ def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
         ``.uns[uns_key]``.
     uns_key : str, default "coloc"
         Destination key in ``.uns``.
+    lazy : bool, default True
+        Retain the per-spot probabilities so :meth:`ColocProbs.joint` can compute
+        higher-order probabilities on demand. Set ``False`` when only the pairwise
+        matrix is needed to avoid holding the ``spots x cell_types`` array in
+        memory (``joint`` then raises).
 
     Returns
     -------
@@ -208,6 +227,16 @@ def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
         reachable directly by attribute delegation) and the lazy
         :meth:`ColocProbs.joint` accessor for higher-order probabilities.
     """
+    if _accessors.is_scverse(CTprobs) and (
+        spotSamples is not None or spotweights is not None
+    ):
+        raise ValueError(
+            "With an AnnData/MuData, pass sample labels and weights via "
+            "sample_key=/weights_key= (columns in .obs) rather than "
+            "spotSamples=/spotweights= Series, so the stored summary is "
+            "sufficient for ColocProbs.from_anndata() to rebuild the object."
+        )
+
     props = _accessors.get_ct_props(CTprobs, obsm_key, modality)
 
     if spotSamples is not None:
@@ -217,6 +246,13 @@ def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
     else:
         samples = pd.Series("all", index=props.index)
     samples = samples.reindex(props.index)
+    n_missing = int(samples.isna().sum())
+    if n_missing:
+        warnings.warn(
+            f"{n_missing} spot(s) have no sample label and were dropped from the "
+            "co-localization computation.",
+            stacklevel=2,
+        )
 
     if spotweights is not None:
         weights = spotweights
@@ -234,7 +270,17 @@ def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
             coloc_mat = (group.T.values @ group.values) / len(group)
         else:
             w = weights.loc[group.index].values
-            coloc_mat = (group.T.values @ (group.values * w[:, None])) / w.sum()
+            w_sum = w.sum()
+            if w_sum:
+                coloc_mat = (group.T.values @ (group.values * w[:, None])) / w_sum
+            else:
+                warnings.warn(
+                    f"sample {smple!r} has zero total weight; its co-localization "
+                    "matrix is undefined (NaN).",
+                    stacklevel=2,
+                )
+                n_ct = group.shape[1]
+                coloc_mat = np.full((n_ct, n_ct), np.nan)
         df_smple = pd.DataFrame(coloc_mat, index=group.columns, columns=group.columns)
         df_smple["sample"] = smple
         results.append(df_smple)
@@ -247,7 +293,7 @@ def getColocProbs(CTprobs, spotSamples=None, spotweights=None, *,
             "params": params,
         }
 
-    return ColocProbs(pairwise, props, samples, weights, params)
+    return ColocProbs(pairwise, props, samples, weights, params, lazy=lazy)
 
 # %%
 

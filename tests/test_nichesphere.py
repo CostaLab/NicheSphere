@@ -324,6 +324,60 @@ class TestGetColocProbsScverse:
         assert "coloc" in mdata["visium"].uns
         assert cp.pairwise.shape[0] == N_CTS * spot_samples.nunique()
 
+    def test_loose_series_with_anndata_rejected(self, ct_props, spot_samples):
+        # Passing spotSamples/spotweights Series with a scverse object would
+        # produce an object that from_anndata() cannot faithfully rebuild.
+        adata = self._anndata(ct_props, spot_samples)
+        with pytest.raises(ValueError, match="sample_key"):
+            coloc.getColocProbs(adata, spotSamples=spot_samples)
+        with pytest.raises(ValueError, match="sample_key"):
+            coloc.getColocProbs(
+                adata, sample_key="patient",
+                spotweights=pd.Series(1.0, index=ct_props.index),
+            )
+
+
+class TestGetColocProbsFixes:
+    """Guards and edge cases: lazy memory, zero weights, unlabeled spots."""
+
+    def test_lazy_false_drops_props_and_joint_raises(self, ct_props, spot_samples):
+        cp = coloc.getColocProbs(
+            CTprobs=ct_props, spotSamples=spot_samples, lazy=False
+        )
+        # Pairwise result is still fully available...
+        assert cp.pairwise[CELL_TYPES].shape[1] == N_CTS
+        assert cp._props is None
+        # ...but higher-order queries are refused with a clear error.
+        with pytest.raises(RuntimeError, match="lazy=True"):
+            cp.joint(["CM", "Mac"])
+
+    def test_lazy_true_is_default(self, coloc_probs):
+        assert coloc_probs._props is not None
+        # joint still works on the default object.
+        assert np.isfinite(coloc_probs.joint(["CM", "Mac"], sample="ctrl_1"))
+
+    def test_zero_weight_sample_is_nan_not_inf(self, ct_props, spot_samples):
+        # All weights zero for exp_1 -> that sample's matrix is NaN, not inf.
+        w = pd.Series(1.0, index=ct_props.index)
+        w[spot_samples == "exp_1"] = 0.0
+        with pytest.warns(UserWarning, match="zero total weight"):
+            cp = coloc.getColocProbs(
+                CTprobs=ct_props, spotSamples=spot_samples, spotweights=w
+            )
+        exp_block = cp.pairwise[cp.pairwise["sample"] == "exp_1"][CELL_TYPES]
+        assert exp_block.isna().all().all()
+        # joint on the degenerate sample is NaN, not inf.
+        assert np.isnan(cp.joint(["CM", "Mac"], sample="exp_1"))
+        # The healthy sample is unaffected.
+        ctrl_block = cp.pairwise[cp.pairwise["sample"] == "ctrl_1"][CELL_TYPES]
+        assert np.isfinite(ctrl_block.values).all()
+
+    def test_unlabeled_spots_warn(self, ct_props, spot_samples):
+        samples = spot_samples.copy()
+        samples.iloc[:3] = np.nan  # three spots with no sample label
+        with pytest.warns(UserWarning, match="no sample label"):
+            coloc.getColocProbs(CTprobs=ct_props, spotSamples=samples)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. nichesphere.tl

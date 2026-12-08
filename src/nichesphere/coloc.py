@@ -76,6 +76,14 @@ class ColocProbs:
     def __getitem__(self, key):
         return self.pairwise[key]
 
+    def __iter__(self):
+        # Match DataFrame iteration (yields column labels); dunders bypass
+        # __getattr__, so delegation must be explicit.
+        return iter(self.pairwise)
+
+    def __contains__(self, key):
+        return key in self.pairwise
+
     def __len__(self):
         return len(self.pairwise)
 

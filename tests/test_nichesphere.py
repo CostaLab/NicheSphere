@@ -231,6 +231,10 @@ class TestColocProbsObject:
         assert list(coloc_probs.columns) == list(coloc_probs.pairwise.columns)
         assert coloc_probs[CELL_TYPES].shape[1] == N_CTS
         assert len(coloc_probs) == len(coloc_probs.pairwise)
+        # Iteration and membership match the DataFrame (yield/check columns).
+        assert list(coloc_probs) == list(coloc_probs.pairwise)
+        assert "sample" in coloc_probs
+        assert "not_a_column" not in coloc_probs
         # Drop-in for reshapeColoc without unwrapping.
         assert isinstance(coloc.reshapeColoc(coloc_probs, complete=1), pd.DataFrame)
 

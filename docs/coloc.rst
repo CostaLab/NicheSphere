@@ -10,6 +10,7 @@ Focused on differential co-localization
    :toctree: generated
    :nosignatures:
 
+   ~nichesphere.coloc.ColocProbs
    ~nichesphere.coloc.OvsE_coloc_test
    ~nichesphere.coloc.OvsE_coloc_test_adjPval
    ~nichesphere.coloc.cellCatContained

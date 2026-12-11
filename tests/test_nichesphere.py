@@ -52,8 +52,8 @@ def coloc_probs(ct_props, spot_samples):
 
 @pytest.fixture
 def coloc_per_sample(coloc_probs):
-    """colocPerSample as returned by reshapeColoc."""
-    return coloc.reshapeColoc(CTcoloc=coloc_probs, complete=1)
+    """The cell-type-pair x sample table (now produced directly by getColocProbs)."""
+    return coloc_probs.pair_sample
 
 
 @pytest.fixture
@@ -147,22 +147,20 @@ class TestImport:
 class TestGetColocProbs:
     def test_returns_colocprobs(self, coloc_probs):
         assert isinstance(coloc_probs, coloc.ColocProbs)
-        assert isinstance(coloc_probs.pairwise, pd.DataFrame)
+        assert isinstance(coloc_probs.pair_sample, pd.DataFrame)
 
-    def test_has_sample_column(self, coloc_probs):
-        assert "sample" in coloc_probs.columns
+    def test_index_is_samples(self, coloc_probs, spot_samples):
+        assert set(coloc_probs.pair_sample.index) == set(spot_samples.unique())
 
-    def test_cell_type_columns_present(self, coloc_probs):
-        for ct in CELL_TYPES:
-            assert ct in coloc_probs.columns
+    def test_columns_are_ct_pairs(self, coloc_probs):
+        for pair in (f"{a}-{b}" for a in CELL_TYPES for b in CELL_TYPES):
+            assert pair in coloc_probs.columns
 
     def test_values_non_negative(self, coloc_probs):
-        numeric = coloc_probs[CELL_TYPES]
-        assert (numeric >= 0).all().all()
+        assert (coloc_probs.pair_sample.fillna(0) >= 0).all().all()
 
-    def test_one_row_per_ct_per_sample(self, coloc_probs, spot_samples):
-        n_samples = spot_samples.nunique()
-        assert len(coloc_probs) == N_CTS * n_samples
+    def test_rows_sum_to_one(self, coloc_probs):
+        assert (coloc_probs.pair_sample.sum(axis=1) - 1.0).abs().max() < 1e-6
 
 
 class TestReshapeColoc:
@@ -181,6 +179,23 @@ class TestReshapeColoc:
     def test_rows_sum_to_one(self, coloc_per_sample):
         row_sums = coloc_per_sample.sum(axis=1)
         assert (row_sums - 1.0).abs().max() < 1e-6
+
+    def test_reshape_raw_ctxct_matrix(self):
+        # reshapeColoc turns a per-sample ct x ct matrix (tagged with a 'sample'
+        # column) into a pairs x samples table; still public though getColocProbs
+        # now calls it internally.
+        cts = ["A", "B"]
+        blocks = []
+        for s, vals in [("s1", [[0.4, 0.1], [0.1, 0.4]]),
+                        ("s2", [[0.25, 0.25], [0.25, 0.25]])]:
+            b = pd.DataFrame(vals, index=cts, columns=cts)
+            b["sample"] = s
+            blocks.append(b)
+        out = coloc.reshapeColoc(pd.concat(blocks), complete=1)
+        assert list(out.index) == ["s1", "s2"]
+        assert set(out.columns) == {"A-A", "A-B", "B-A", "B-B"}
+        assert np.isclose(out.loc["s1", "A-B"], 0.1)
+        assert (out.sum(axis=1) - 1.0).abs().max() < 1e-6
 
 
 class TestDiffColocTest:
@@ -227,22 +242,20 @@ class TestColocProbsObject:
     """Lazy higher-order queries and DataFrame drop-in behavior."""
 
     def test_behaves_like_dataframe(self, coloc_probs):
-        # Attribute, item and len delegation to the pairwise matrix.
-        assert list(coloc_probs.columns) == list(coloc_probs.pairwise.columns)
-        assert coloc_probs[CELL_TYPES].shape[1] == N_CTS
-        assert len(coloc_probs) == len(coloc_probs.pairwise)
-        # Iteration and membership match the DataFrame (yield/check columns).
-        assert list(coloc_probs) == list(coloc_probs.pairwise)
-        assert "sample" in coloc_probs
-        assert "not_a_column" not in coloc_probs
-        # Drop-in for reshapeColoc without unwrapping.
-        assert isinstance(coloc.reshapeColoc(coloc_probs, complete=1), pd.DataFrame)
+        # Attribute, item, len, iteration and membership delegate to the
+        # pairs x samples table (the object's public face).
+        ps = coloc_probs.pair_sample
+        assert list(coloc_probs.columns) == list(ps.columns)
+        assert len(coloc_probs) == len(ps)
+        assert list(coloc_probs) == list(ps)  # iteration yields column (pair) labels
+        assert "CM-Fib" in coloc_probs
+        assert "not_a_pair" not in coloc_probs
+        # Indexing a pair column returns the per-sample Series.
+        assert coloc_probs["CM-Fib"].shape[0] == ps.shape[0]
 
-    def test_joint_order2_matches_pairwise(self, coloc_probs):
-        pw = coloc_probs.pairwise
-        s = pw["sample"].unique()[0]
-        block = pw[pw["sample"] == s]
-        expected = block.loc["CM", "Fib"]
+    def test_joint_order2_matches_pair_sample(self, coloc_probs):
+        s = coloc_probs.pair_sample.index[0]
+        expected = coloc_probs.pair_sample.loc[s, "CM-Fib"]
         assert np.isclose(coloc_probs.joint(["CM", "Fib"], sample=s), expected)
         # Order of arguments is irrelevant.
         assert np.isclose(
@@ -291,26 +304,33 @@ class TestGetColocProbsScverse:
     def test_anndata_matches_pandas(self, ct_props, spot_samples, coloc_probs):
         adata = self._anndata(ct_props, spot_samples)
         cp = coloc.getColocProbs(adata, sample_key="patient")
-        assert np.allclose(
-            cp.pairwise[CELL_TYPES].values, coloc_probs.pairwise[CELL_TYPES].values
-        )
+        a = cp.pair_sample.sort_index()
+        b = coloc_probs.pair_sample.sort_index()
+        assert list(a.columns) == list(b.columns)
+        assert np.allclose(a.values, b.values, equal_nan=True)
 
-    def test_stores_serializable_uns(self, ct_props, spot_samples):
+    def test_stores_pair_sample_in_uns(self, ct_props, spot_samples):
         adata = self._anndata(ct_props, spot_samples)
         coloc.getColocProbs(adata, sample_key="patient")
         stored = adata.uns["coloc"]
-        assert isinstance(stored["pairwise"], pd.DataFrame)
-        assert stored["params"]["sample_key"] == "patient"
+        assert isinstance(stored, pd.DataFrame)  # table only, not a dict
+        assert "CM-Fib" in stored.columns
+        assert adata.uns["coloc_params"]["method"] == "proportions"
+        assert adata.uns["coloc_params"]["sample_key"] == "patient"
 
     def test_store_false_skips_uns(self, ct_props, spot_samples):
         adata = self._anndata(ct_props, spot_samples)
         coloc.getColocProbs(adata, sample_key="patient", store=False)
         assert "coloc" not in adata.uns
+        assert "coloc_params" not in adata.uns
 
     def test_from_anndata_roundtrip(self, ct_props, spot_samples):
         adata = self._anndata(ct_props, spot_samples)
         cp = coloc.getColocProbs(adata, sample_key="patient")
         rebuilt = coloc.ColocProbs.from_anndata(adata)
+        # Table restored...
+        pd.testing.assert_frame_equal(rebuilt.pair_sample, cp.pair_sample)
+        # ...and joint() works again from the re-read per-spot data.
         assert np.isclose(
             rebuilt.joint(["CM", "EC"], sample="ctrl_1"),
             cp.joint(["CM", "EC"], sample="ctrl_1"),
@@ -322,7 +342,7 @@ class TestGetColocProbsScverse:
         mdata = mudata.MuData({"visium": adata})
         cp = coloc.getColocProbs(mdata, sample_key="patient", modality="visium")
         assert "coloc" in mdata["visium"].uns
-        assert cp.pairwise.shape[0] == N_CTS * spot_samples.nunique()
+        assert cp.pair_sample.shape[0] == spot_samples.nunique()
 
     def test_loose_series_with_anndata_rejected(self, ct_props, spot_samples):
         # Passing spotSamples/spotweights Series with a scverse object would
@@ -344,39 +364,119 @@ class TestGetColocProbsFixes:
         cp = coloc.getColocProbs(
             CTprobs=ct_props, spotSamples=spot_samples, lazy=False
         )
-        # Pairwise result is still fully available...
-        assert cp.pairwise[CELL_TYPES].shape[1] == N_CTS
-        assert cp._props is None
+        # The pairs x samples table is still fully available...
+        assert isinstance(cp.pair_sample, pd.DataFrame)
+        assert cp._cp_props is None
         # ...but higher-order queries are refused with a clear error.
         with pytest.raises(RuntimeError, match="lazy=True"):
             cp.joint(["CM", "Mac"])
 
     def test_lazy_true_is_default(self, coloc_probs):
-        assert coloc_probs._props is not None
+        assert coloc_probs._cp_props is not None
         # joint still works on the default object.
         assert np.isfinite(coloc_probs.joint(["CM", "Mac"], sample="ctrl_1"))
 
     def test_zero_weight_sample_is_nan_not_inf(self, ct_props, spot_samples):
-        # All weights zero for exp_1 -> that sample's matrix is NaN, not inf.
+        # All weights zero for exp_1 -> that sample's row is NaN, not inf.
         w = pd.Series(1.0, index=ct_props.index)
         w[spot_samples == "exp_1"] = 0.0
         with pytest.warns(UserWarning, match="zero total weight"):
             cp = coloc.getColocProbs(
                 CTprobs=ct_props, spotSamples=spot_samples, spotweights=w
             )
-        exp_block = cp.pairwise[cp.pairwise["sample"] == "exp_1"][CELL_TYPES]
-        assert exp_block.isna().all().all()
+        assert cp.pair_sample.loc["exp_1"].isna().all()
         # joint on the degenerate sample is NaN, not inf.
         assert np.isnan(cp.joint(["CM", "Mac"], sample="exp_1"))
         # The healthy sample is unaffected.
-        ctrl_block = cp.pairwise[cp.pairwise["sample"] == "ctrl_1"][CELL_TYPES]
-        assert np.isfinite(ctrl_block.values).all()
+        assert np.isfinite(cp.pair_sample.loc["ctrl_1"].values).all()
 
     def test_unlabeled_spots_warn(self, ct_props, spot_samples):
         samples = spot_samples.copy()
         samples.iloc[:3] = np.nan  # three spots with no sample label
         with pytest.warns(UserWarning, match="no sample label"):
             coloc.getColocProbs(CTprobs=ct_props, spotSamples=samples)
+
+    def test_cell_type_named_sample_is_fine(self, ct_props, spot_samples):
+        # The pairs table is built directly now, so "sample" is no longer a
+        # reserved name (it used to clash with the internal sample column).
+        renamed = ct_props.rename(columns={CELL_TYPES[0]: "sample"})
+        cp = coloc.getColocProbs(CTprobs=renamed, spotSamples=spot_samples)
+        assert "sample-Fib" in cp.columns
+        assert np.allclose(cp.sum(axis=1), 1.0)
+
+    def test_unknown_method_raises(self, ct_props, spot_samples):
+        with pytest.raises(ValueError, match="unknown method"):
+            coloc.getColocProbs(
+                CTprobs=ct_props, spotSamples=spot_samples, method="nope"
+            )
+
+
+class TestGetColocProbsSC:
+    """Unified single-cell-resolution methods (knn/radius) via getColocProbs."""
+
+    def _sc_anndata(self):
+        anndata = pytest.importorskip("anndata")
+        rng = np.random.default_rng(7)
+        n = 120
+        obs = pd.DataFrame(
+            {
+                "ct": pd.Categorical(
+                    rng.choice(CELL_TYPES, size=n), categories=CELL_TYPES
+                ),
+                "slide": (["s1"] * (n // 2)) + (["s2"] * (n // 2)),
+            },
+            index=[f"cell{i}" for i in range(n)],
+        )
+        adata = anndata.AnnData(np.zeros((n, 2)), obs=obs)
+        adata.obsm["spatial"] = rng.uniform(0, 100, size=(n, 2))
+        return adata
+
+    def test_knn_pairs_by_sample(self):
+        adata = self._sc_anndata()
+        cp = coloc.getColocProbs(
+            adata, method="knn", cluster_col="ct", sample_key="slide", k=5
+        )
+        assert set(cp.pair_sample.index) == {"s1", "s2"}
+        assert "CM-Fib" in cp.pair_sample.columns
+        assert np.allclose(cp.pair_sample.sum(axis=1).values, 1.0)
+        assert isinstance(adata.uns["coloc"], pd.DataFrame)
+        assert adata.uns["coloc_params"]["method"] == "knn"
+
+    def test_radius_pairs_by_sample(self):
+        adata = self._sc_anndata()
+        cp = coloc.getColocProbs(
+            adata, method="radius", cluster_col="ct", sample_key="slide",
+            radius=40.0,
+        )
+        assert set(cp.pair_sample.index) == {"s1", "s2"}
+        assert np.allclose(cp.pair_sample.sum(axis=1).values, 1.0)
+        assert adata.uns["coloc_params"]["method"] == "radius"
+
+    def test_no_sample_key_single_sample(self):
+        adata = self._sc_anndata()
+        cp = coloc.getColocProbs(adata, method="knn", cluster_col="ct", k=5)
+        assert list(cp.pair_sample.index) == ["all"]
+
+    def test_sc_method_rejects_joint(self):
+        adata = self._sc_anndata()
+        cp = coloc.getColocProbs(adata, method="knn", cluster_col="ct", k=5)
+        with pytest.raises(RuntimeError, match="method='proportions'"):
+            cp.joint(["CM", "Fib"])
+
+    def test_knn_requires_cluster_col(self):
+        adata = self._sc_anndata()
+        with pytest.raises(ValueError, match="cluster_col"):
+            coloc.getColocProbs(adata, method="knn")
+
+    def test_sc_method_requires_scverse(self, ct_props, spot_samples):
+        with pytest.raises(ValueError, match="requires an AnnData"):
+            coloc.getColocProbs(ct_props, method="knn", cluster_col="ct")
+
+    def test_legacy_knn_wrapper_matches(self):
+        adata = self._sc_anndata()
+        legacy = coloc.compute_sc_spatial_knn_coloc_matrix(adata, "ct", k=5)
+        assert legacy.shape == (N_CTS, N_CTS)
+        assert np.isclose(np.nansum(legacy.values), 1.0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

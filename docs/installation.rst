@@ -29,6 +29,19 @@ The easiest way to install **NicheSphere** is directly from `PyPI <https://pypi.
     pip install NicheSphere
 
 
+Tutorial dependencies
+---------------------
+The tutorial notebooks also use MuData, LIANA, pyCrossTalkeR, PILOT, gravis
+and community-layout. Install them together with **NicheSphere** through the
+``tutorial`` extra:
+
+.. code-block:: bash
+
+    pip install "NicheSphere[tutorial]"
+
+The data for all tutorials can be downloaded from `Zenodo <https://doi.org/10.5281/zenodo.22678370>`_.
+
+
 .. _installation_github:
 From GitHub (Development Version)
 -----------

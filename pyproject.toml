@@ -24,6 +24,13 @@ joblib = "^1.5.3"
 statsmodels = "^0.14.6"
 plotly = ">=5.0.0"
 gravis = {version = "^0.1.0", optional = true}
+# Only needed to run the tutorial notebooks (extra "tutorial").
+mudata = {version = "*", optional = true}
+community-layout = {version = "*", optional = true}
+liana = {version = "*", optional = true}
+pycrosstalker = {version = "*", optional = true}
+pilotpy = {version = "*", optional = true}
+nbformat = {version = ">=4.2.0", optional = true}  # plotly's fig.show() inside notebooks
 
 [build-system]
 requires = ["poetry-core"]
@@ -31,6 +38,7 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.poetry.extras]
 viz = ["gravis"]
+tutorial = ["gravis", "mudata", "community-layout", "liana", "pycrosstalker", "pilotpy", "nbformat"]
 
 [dependency-groups]
 dev = [

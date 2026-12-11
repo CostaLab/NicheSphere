@@ -1,49 +1,14 @@
 # %%
 import pandas as pd
 import numpy as np
-import scipy
 import seaborn as sns
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import networkx as nx
-import sklearn
-from matplotlib.colors import ListedColormap
 from scipy.stats import ranksums
 
-def unique(array):
-    """get unique elements in array without re-sorting
-
-    Parameters
-    ----------
-    array : np.array
-
-    Returns
-    -------
-    uniq[index.argsort()] : np.array of unique elements of the original array in original order
-    """
-    uniq, index = np.unique(array, return_index=True)
-    return uniq[index.argsort()]
-
-#%%
-
-def cellCatContained(pair, cellCat):
-    """Check if a cell group (niche/type/category) is contained in a cell type pair
-
-    Parameters
-    ----------
-    pair : list
-        cell type list (usually cell type pairs in the form [cellTypeA,cellTypeB])
-
-    cellCat : list
-        list of cell types in a cell group (niche/type/category)
-
-    Returns
-    -------
-    True or False
-    """
-    
-    contained=[cellType in pair for cellType in cellCat]
-    return True in contained
+from . import _utils
+from ._utils import unique, cellCatContained  # noqa: F401  (public API)
 
 # %%
 def calculate_LR_CT_pair_scores_dir(ccommTable, LRscoresCol):
@@ -65,57 +30,6 @@ def calculate_LR_CT_pair_scores_dir(ccommTable, LRscoresCol):
     scores = ccommTable[LRscoresCol].groupby(ccommTable['allpair']).sum()
     return scores
 #%%
-def lr_ctPairScores_perCat_dir_old(ccommTable, db, dbCatCol, dbMatchCol, ccommMatchCol, ccommLRscoresCol, oneCTinteractions, condition, pairCatDF):
-    """Calculate cell communication scores per ligand category from a database
-    
-    Parameters
-    ----------
-    ccommTable : pd.DataFrame
-        Condition specific cell - cell communication table (output from CrossTalkeR)
-    db : pd.DataFrame
-        database table with information about element (ligand or receptor or both) category (eg: biological processes)
-    dbCatCol : str
-        column in the database table containing the category (eg: biological process) with which the ligands/receptors/LR pairs are associated
-    dbMatchCol : str
-        column in the database table containing the elements (ligands/receptors/LR pairs) associated to the categories
-    ccommMatchCol : str
-        column in the ccommTable table containing the elements (ligands/receptors/LR pairs) associated to the categories
-    ccommLRscoresCol : str
-        name of the ccommTable column where the LR scores are (usually 'MeanLR' for CrossTalkeR)
-    oneCTinteractions : list
-        list of single cell interactions (celltype@celltype)
-    condition : str
-        name of the analyzed condition (a column with this string will be added to the resulting table)
-    pairCatDF : pd.DataFrame
-        dataframe of cell pairs and corresponding co-localization niche pairs
-    Returns
-    -------
-    CTpairScores_byCat : pd.DataFrame
-        cell communication table with new columns 'cell_pairs', 'niche_pairs', 'LRcat' and 'condition'
-    """
-    pairCatDF.index=pairCatDF.cell_pairs
-    db[dbMatchCol]=db[dbMatchCol].str.lower()
-    ccommTable=ccommTable.iloc[[not(x in oneCTinteractions) for x in ccommTable['cellpair']],:]
-    CTpairScores_byCat=pd.DataFrame()
-    for cat in db[dbCatCol].unique():    
-    
-        ccommScores_plt=pd.DataFrame(calculate_LR_CT_pair_scores_dir(ccommTable=ccommTable[[x in db[dbMatchCol][db[dbCatCol]==cat].tolist() for x in ccommTable[ccommMatchCol].str.lower().tolist()]], LRscoresCol=ccommLRscoresCol))
-        
-        ct1=[x[0] for x in ccommScores_plt.index.str.split('/')]
-        ct2=[x[1].split('@')[1] for x in ccommScores_plt.index.str.split('/')]
-        ccommScores_plt['cellpair']=[ct1[i]+'->'+ct2[i] for i in range(len(ccommScores_plt.index))]
-        
-        boxplotDF=pairCatDF.loc[ccommScores_plt.cellpair,:]
-        boxplotDF.index=ccommScores_plt.index
-        boxplotDF['LRscores']=ccommScores_plt[ccommLRscoresCol]
-        boxplotDF['LRcat']=cat
-        CTpairScores_byCat=pd.concat([CTpairScores_byCat, boxplotDF])
-    
-    CTpairScores_byCat['condition']=condition
-        
-    return CTpairScores_byCat
-
-# %%
 
 def lr_ctPairScores_perCat_dir(ccommTable, db, dbCatCol, dbMatchCol, ccommMatchCol, ccommLRscoresCol, oneCTinteractions, condition, pairCatDF):
     """Calculate cell communication scores per ligand category from a database
@@ -256,36 +170,6 @@ def equalizeScoresTables(ctrlTbl, expTbl, ctrlCondition, expCondition):
 
     return ctrlTbl, expTbl
 #%%
-def diffCcommStats_old(c1CTpairScores_byCat, c2CTpairScores_byCat, cellCatCol):
-    """Differential cell communication per LR category (eg: biological process)
-    
-    Parameters
-    ----------
-    c1CTpairScores_byCat : pd.DataFrame
-        exp cell communication table with all interactions
-    c2CTpairScores_byCat : pd.DataFrame
-        control cell communication table with all interactions
-    cellCatCol : str
-        name of the column in the communication tables containing the cell pair grouping we would like to compare
-        (eg: 'niche_pairs', 'cell_pairs')
-    Returns
-    -------
-    diffCommTable : pd.DataFrame
-        dataframe of Wilcoxon statictics and p-values for each cell pair grouping in each LR category (eg: biological process)
-        columns are named 'wilcoxStat', 'wilcoxPval', 'cellCat' and 'LRcat'
-    
-    """
-    diffCommTable=pd.DataFrame()
-    for LRcat in c1CTpairScores_byCat.LRcat.unique():
-        tmp=pd.DataFrame([scipy.stats.ranksums(c1CTpairScores_byCat.LRscores[(c1CTpairScores_byCat[cellCatCol]==cat) & (c1CTpairScores_byCat.LRcat==LRcat)], c2CTpairScores_byCat.LRscores[(c2CTpairScores_byCat[cellCatCol]==cat) & (c2CTpairScores_byCat.LRcat==LRcat)]).statistic for cat in c1CTpairScores_byCat[cellCatCol].unique()],
-                        columns=['wilcoxStat'])
-        tmp['wilcoxPval']=[scipy.stats.ranksums(c1CTpairScores_byCat.LRscores[(c1CTpairScores_byCat[cellCatCol]==cat) & (c1CTpairScores_byCat.LRcat==LRcat)], c2CTpairScores_byCat.LRscores[(c2CTpairScores_byCat[cellCatCol]==cat) & (c2CTpairScores_byCat.LRcat==LRcat)]).pvalue for cat in c1CTpairScores_byCat[cellCatCol].unique()]
-        tmp['cellCat']=c1CTpairScores_byCat[cellCatCol].unique()
-        tmp['LRcat']=LRcat
-        diffCommTable=pd.concat([diffCommTable, tmp])
-    
-    return diffCommTable
-# %%
 
 def diffCcommStats(c1CTpairScores_byCat, c2CTpairScores_byCat, cellCatCol):
     """Differential cell communication per LR category (eg: biological process)
@@ -392,41 +276,6 @@ def plotDiffCcommStatsHM(diffCommTable, min_pval, vmin=None, vmax=None):
     return x_hm, plot
 
 #%%
-def getDiffComm_old(diffCommTbl, pairCatDF, ncells, cat):
-    """get the differential communication scores for a specific LR category
-    
-    Parameters
-    ----------
-    diffCommTbl : pd.DataFrame
-        differential communication scores dataframe of cell pairs (or groupings) x LR categories
-        (obtained with plotDiffCcommStatsHM function)
-    pairCatDF : pd.DataFrame
-    ncells : int
-        number of cells or groups
-    cat : str 
-        LR category to be tested
-    Returns
-    -------
-    x_chem : pd.DataFrame
-        cells x cells or groups x groups dataframe of differential communication scores for a specific LR category
-    """
-    x=pd.DataFrame(pairCatDF.cell_pairs)
-    x['wilcoxStat']=0.0
-    x.index=pairCatDF.cell_pairs
-
-    
-    for i in diffCommTbl.columns:
-        x.loc[i, 'wilcoxStat']=diffCommTbl[i][cat]
-
-    
-    x=pd.Series(x.wilcoxStat)
-    x_chem=pd.DataFrame(np.array(x).reshape(-1, ncells))
-    x_chem.columns=unique([x.split('->')[0] for x in pairCatDF.cell_pairs])
-    x_chem.index=unique([x.split('->')[0] for x in pairCatDF.cell_pairs])
-
-    return x_chem
-
-#%%
 
 def getDiffComm(diffCommTbl, pairCatDF, ncells, cat):
     """get the differential communication scores for a specific LR category
@@ -512,7 +361,8 @@ def catNW(x_chem,colocNW, cell_group, group=None, group_cmap='tab20', ncols=20, 
     fsize : tuple
         figure size in the form (x,y)
     pos : dict
-        dictionary containing the calculated 2D positions (x, y coordinates) for every node
+        dictionary containing the calculated 2D positions (x, y coordinates)
+        for every node. When given it is used as is and ``layout`` is ignored.
     edge_scale : float
         factor to scale the edge width
     
@@ -524,215 +374,78 @@ def catNW(x_chem,colocNW, cell_group, group=None, group_cmap='tab20', ncols=20, 
     Network plot
     """
 
-    # Choose colormap
-    cmap = plt.cm.RdBu
-    # Get the colormap colors
-    cmap3 = cmap(np.arange(cmap.N))
-    # Set alpha (transparency)
-    cmap3[:,-1] = np.linspace(0, alpha, cmap.N)
-    c1=cmap3.copy()
-    # Create new colormap
-    cmap3 = ListedColormap(cmap3)
-    
-    # Choose colormap
-    cmap = plt.cm.RdBu_r
-    # Get the colormap colors
-    cmap4 = cmap(np.arange(cmap.N))
-    # Set alpha (transparency)
-    cmap4[:,-1] = np.linspace(0, alpha, cmap.N)
-    c2=cmap4.copy()
-    # Create new colormap
-    cmap4 = ListedColormap(cmap4)
+    cmap3, cmap4, mymap, graycmp = _utils.diff_edge_cmaps(alpha)
 
-    colors = np.vstack((np.flip(c1[128:256], axis=0), c2[128:256]))
-    mymap = mcolors.LinearSegmentedColormap.from_list('my_colormap', colors)
-    
-    cmap=mcolors.LinearSegmentedColormap.from_list("WhiteGray",['white','lightgrey'])
-    # Get the colormap colors
-    graycmp = cmap(np.arange(cmap.N))
-    # Set alpha (transparency)
-    graycmp[:,-1] = np.linspace(0, alpha-0.2, cmap.N)
-    c3=graycmp.copy()
-    # Create new colormap
-    graycmp = ListedColormap(graycmp)
-    
     #cell group cmap
-    cmap = plt.colormaps[group_cmap].resampled(ncols)
-    if clist == None:
+    if clist is None:
+        cmap = plt.colormaps[group_cmap].resampled(ncols)
         cgroup_cmap=[mcolors.rgb2hex(cmap(i)[:3]) for i in range(cmap.N)]
     else:
         cgroup_cmap=clist
-    
-    ###
+
     # create comm network
     G=nx.Graph()
     G.add_nodes_from(colocNW)
     G.add_edges_from(colocNW.edges())
     G=G.to_directed()
-    ###
 
-       
-    ## Node color groups
+    ## Node color groups: each node takes its niche's color (dict key order)
     if color_group is None:
-        ## FIX: Map node colors based on exact dictionary key order matching G.nodes()
-        niche_keys = list(cell_group.keys())
-        niche_color_map = {niche_keys[i]: cgroup_cmap[i] for i in range(len(niche_keys))}
-        
         node_to_color = {}
-        for niche_id, members in cell_group.items():
-            assigned_color = niche_color_map[niche_id]
+        for i, members in enumerate(cell_group.values()):
             for node in members:
-                node_to_color[node] = assigned_color
+                node_to_color[node] = cgroup_cmap[i]
+        color_group = pd.Series([node_to_color.get(node, '#cccccc') for node in G.nodes], index=list(G.nodes))
 
-        color_group = pd.Series([node_to_color.get(node, '#cccccc') for node in list(G.nodes)], index=list(G.nodes))
-        #color_group=pd.Series(list(G.nodes))
-        #i=0
-        #for k in list(cell_group.keys()):
-        #    color_group[[cellCatContained(pair=p, cellCat=cell_group[k]) for p in color_group]]=cgroup_cmap[i]
-        #    i=i+1
-        
     ## Edge thickness
-    for x in list(G.edges):
-        G[x[0]][x[1]]['weight'] = x_chem.loc[x[0], x[1]]
-    
-    ### different layouts
-    if layout=='neato':
-        pos = nx.drawing.nx_agraph.graphviz_layout(G,prog='neato')
-    if layout=='dot':
-        pos = nx.drawing.nx_agraph.graphviz_layout(G,prog='dot')
-    if layout=='kamada_kawai':
-        pos = nx.drawing.kamada_kawai_layout(G)
-    if layout=='spring':
-        pos = nx.drawing.spring_layout(G)
-    if layout=='spectral':
-        pos = nx.drawing.spectral_layout(G)
-    if layout=='circular':
-        pos = nx.drawing.circular_layout(G)
-    if layout=='force_atlas2':
-        pos = nx.drawing.forceatlas2_layout(G)
-    if layout=='fruchterman_reingold':
-        pos = nx.drawing.fruchterman_reingold_layout(G)
-    if layout=='random':
-        pos = nx.drawing.random_layout(G)
+    for u, v in G.edges:
+        G[u][v]['weight'] = x_chem.loc[u, v]
 
-    if pos!=None:
-        pos=pos
+    if pos is None:
+        pos = _utils.graph_layout(G, layout)
+    pos_edges = pos
 
     ## Label positions
-    pos_attrs = {}
-    for node, coords in pos.items():
-        pos_attrs[node] = (coords[0], coords[1]+lab_spacing)
+    pos_attrs = {node: (coords[0], coords[1]+lab_spacing) for node, coords in pos.items()}
 
-
-    #to_remove=[(a,b) for a, b, attrs in G.edges(data=True) if attrs["weight"] == 0]
-    to_remove=[(a,b) for a, b, attrs in G.edges(data=True) if np.abs(attrs["weight"]) <= thr]
-    G.remove_edges_from(to_remove)
+    G.remove_edges_from([(a,b) for a, b, attrs in G.edges(data=True) if np.abs(attrs["weight"]) <= thr])
     f,ax1 = plt.subplots(1,1,figsize=fsize,dpi=100) 
 
-    ###
-    weights=nx.get_edge_attributes(G,'weight').values()
-    ## Edge colors based on diff comm
-    edgeCols=pd.Series(['lightblue' if x_chem.loc[x[0], x[1]]<0 else 'orange' for x in list(G.edges)])
-    edgeCols.index=[x[0]+'->'+x[1] for x in list(G.edges)]
-    
-    orange_edges = [(u,v) for u,v in G.edges if edgeCols[u+'->'+v] == 'orange']
-    blue_edges = [(u,v) for u,v in G.edges if edgeCols[u+'->'+v] == 'lightblue']
-    
-    inter=pd.Series(np.abs(pd.Series(list(weights))))
-    inter.index=edgeCols.index
+    ## Edge colors based on diff comm (gray: outside the highlighted group)
+    edges, edgeCols = _utils.edge_groups(G, [x_chem.loc[u, v] for u, v in G.edges], group)
+    inter = np.abs(np.array([G[u][v]['weight'] for u, v in edges], dtype=float))
+    vmax = inter.max() if inter.size else 1.0
+    orange_edges = [e for e, c in zip(edges, edgeCols) if c == 'orange']
+    blue_edges = [e for e, c in zip(edges, edgeCols) if c == 'lightblue']
+    gray_edges = [e for e, c in zip(edges, edgeCols) if c == 'lightgray']
 
-    ####### NEW #######
-    if group!=None:
-        edgeCols[[cellCatContained(pair=[x.split('->')[0], x.split('->')[0]], 
-                   cellCat=group)==False for x in edgeCols.index]]='lightgray'
-        orange_edges = [(u,v) for u,v in G.edges if edgeCols[u+'->'+v] == 'orange']
-        blue_edges = [(u,v) for u,v in G.edges if edgeCols[u+'->'+v] == 'lightblue']
-        gray_edges = [(u,v) for u,v in G.edges if edgeCols[u+'->'+v] == 'lightgray']
-    ###################
-    
-    ###
-    
-    if nodeSize == 'betweeness':
-        ## pagerank sized nodes
-        npg = nx.betweenness_centrality(G)
-        npg=list(npg.values())
-
-        ## edges positions
-        pos_edges=pos        
-        
-        nx.draw_networkx_nodes(G,pos,node_size=50+1000*((npg)/(np.max(npg))),
-            node_color=color_group,ax=ax1)
-
-    if nodeSize == 'pagerank':
-        ## pagerank sized nodes
-        npg = nx.pagerank(G,max_iter=1000, weight=None)
-        npg=list(npg.values())
-
-        ## edges positions
-        pos_edges=pos        
-        
-        nx.draw_networkx_nodes(G,pos,node_size=50+1000*((npg)/(np.max(npg))),
-            node_color=color_group,ax=ax1)
-
-    #### signed stats node sizes
-    if nodeSize in ('signed_betweeness', 'signed_pagerank'):
-
-        pos_edges=pos
-        # Rebuild signed weights on the (already thr-filtered) edge set,
-        # since gCol currently holds abs(x_diff) for edge thickness.
-        G_signed = G.copy()
-
-        G_pos = G_signed.copy()
-        G_pos.remove_edges_from(
-            [(a, b) for a, b, attrs in G_pos.edges(data=True) if attrs['weight'] <= 0]
-        )
-        G_neg = G_signed.copy()
-        G_neg.remove_edges_from(
-            [(a, b) for a, b, attrs in G_neg.edges(data=True) if attrs['weight'] >= 0]
-        )
-
-        if nodeSize == 'signed_betweeness':
-            bw_pos = nx.betweenness_centrality(G_pos)
-            bw_neg = nx.betweenness_centrality(G_neg)
-            npg = [np.log2((1e-10 + bw_pos[n]) / (1e-10 + bw_neg[n])) for n in G.nodes]
-
-        if nodeSize == 'signed_pagerank':
-            pr_pos = nx.pagerank(G_pos)
-            pr_neg = nx.pagerank(G_neg)
-            npg = [np.log2((1e-10 + pr_pos[n]) / (1e-10 + pr_neg[n])) for n in G.nodes]
-
-        npg = np.abs(np.array(npg))  # size by magnitude of imbalance
-
-        nx.draw_networkx_nodes(G,pos,node_size=50+1000*((npg)/(np.max(npg))),
-            node_color=color_group,ax=ax1)
-    ####
-    if nodeSize == None:
-        pos_edges=pos
-
-
+    sizes = _utils.node_sizes(G, nodeSize)
+    if sizes is None:
         nx.draw_networkx_nodes(G,pos,node_color=color_group,ax=ax1)
-    
+    else:
+        nx.draw_networkx_nodes(G,pos,node_size=sizes,node_color=color_group,ax=ax1)
+
     ##########################################
-    if group!=None:
+    if group is not None and gray_edges:
         nx.draw_networkx_edges(G,pos=pos,edge_color=inter[edgeCols=='lightgray'],
             connectionstyle="arc3,rad=0.15", arrowstyle='<->',
-            width=inter[edgeCols=='lightgray']*edge_scale,ax=ax1, edgelist=gray_edges, edge_cmap=graycmp, edge_vmin=-1*np.max(inter), edge_vmax=np.max(inter))
+            width=inter[edgeCols=='lightgray']*edge_scale,ax=ax1, edgelist=gray_edges, edge_cmap=graycmp, edge_vmin=-1*vmax, edge_vmax=vmax)
     ##########################################
     nx.draw_networkx_edges(G,pos=pos_edges,edge_color=inter[edgeCols=='lightblue'],
             connectionstyle="arc3,rad=0.15",
-            width=inter[edgeCols=='lightblue']*edge_scale,ax=ax1, edgelist=blue_edges, edge_cmap=cmap3,edge_vmin=-1*np.max(inter), 
-            edge_vmax=np.max(inter), arrowsize=20)
+            width=inter[edgeCols=='lightblue']*edge_scale,ax=ax1, edgelist=blue_edges, edge_cmap=cmap3,edge_vmin=-1*vmax, 
+            edge_vmax=vmax, arrowsize=20)
     nx.draw_networkx_edges(G,pos=pos_edges,edge_color=inter[edgeCols=='orange'],
             connectionstyle="arc3,rad=0.15",
-            width=inter[edgeCols=='orange']*edge_scale,ax=ax1, edgelist=orange_edges, edge_cmap=cmap4,edge_vmin=-1*np.max(inter), 
-            edge_vmax=np.max(inter), arrowsize=20)
+            width=inter[edgeCols=='orange']*edge_scale,ax=ax1, edgelist=orange_edges, edge_cmap=cmap4,edge_vmin=-1*vmax, 
+            edge_vmax=vmax, arrowsize=20)
     nx.draw_networkx_labels(G,pos_attrs,verticalalignment='bottom',
         font_size=12,clip_on=False,ax=ax1, font_weight='bold')
     f.suptitle(plot_title)
     
     sm = plt.cm.ScalarMappable(cmap=mymap)
     sm._A = []
-    sm.set_clim(-1*np.max(inter), np.max(inter))
+    sm.set_clim(-1*vmax, vmax)
 
     cax = ax1.inset_axes(legend_ax)
     cax.set_xticks([])

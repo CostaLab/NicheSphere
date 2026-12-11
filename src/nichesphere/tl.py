@@ -2,17 +2,16 @@
 import pandas as pd
 import numpy as np
 import random
-import itertools
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import networkx as nx
-import scanpy as sc
 
 from joblib import Parallel, delayed
 import time
 from collections import Counter
-from sklearn.neighbors import NearestNeighbors
-from scipy.sparse import csr_matrix
+
+from . import _utils
+from ._utils import unique, cellCatContained  # noqa: F401  (public API)
 
 
 def get_spot_ct_props(spot_cell_props, sc_ct):
@@ -38,26 +37,6 @@ def get_spot_ct_props(spot_cell_props, sc_ct):
     return spot_mapped_cts
 
 # %%
-def cellCatContained(pair, cellCat):
-    """Generate boolean element indicating whether the specified element (cell pair) is contained in 
-    a list (category)
-
-    Parameters
-    ----------
-    pair : str
-        Evaluated element (cell type pair usually in this context)
-    cellCat : list
-        Category to test (EG: list containing a cell type category)
-
-    Returns
-    -------
-    True or False
-    
-    """
-    
-    contained=[cellType in pair for cellType in cellCat]
-    return True in contained
-# %%
 def cells_niche_colors(CTs, niche_colors, niche_dict):
     """ Make dataframe of cell types with their corresponding niches and colors
 
@@ -78,28 +57,13 @@ def cells_niche_colors(CTs, niche_colors, niche_dict):
     """
     niche_df=pd.DataFrame(CTs, columns=['cell'])
     niche_df['niche']=niche_colors.index[0]
-    niche_df['color']=niche_colors[0]
+    niche_df['color']=niche_colors.iloc[0]
     for key in list(niche_dict.keys()):
         niche_df.loc[[c in niche_dict[key] for c in niche_df.cell], 'niche']=key
         niche_df.loc[niche_df['niche']==key, 'color']=niche_colors[key]
     niche_df.index=niche_df.cell
     niche_df.niche=niche_df.niche.astype('category')
     return niche_df
-#%%
-def unique(array):
-    """get unique elements in array without re-sorting
-
-    Parameters
-    ----------
-    array : np.array
-
-    Returns
-    -------
-    uniq[index.argsort()] : np.array of unique elements of the original array in original order
-    """
-    uniq, index = np.unique(array, return_index=True)
-    return uniq[index.argsort()]
-
 #%%
 def pval_filtered_HMdf(testDF, oneCTinteractions, p, cell_types):
     """ Get dataframe for scores heatmap from dataframe obtained from diffColoc_test()
@@ -251,7 +215,7 @@ def PIC_BGdoubletsOEratios_parallel(seed, adata, annot_col, target_pairs,
         cell_list_downsample = []
 
     random.seed(seed)
-    my_list = list(adata.obs[annot_col])
+    my_list = [str(x) for x in adata.obs[annot_col]]
     random.shuffle(my_list)
 
     if downsample_cells:
@@ -259,21 +223,29 @@ def PIC_BGdoubletsOEratios_parallel(seed, adata, annot_col, target_pairs,
                                    factor=downsampling_factor)
 
     it = iter(my_list)
-    observed_pairs = [f"{a}-{b}" for a, b in zip(it, it)]
-
-    obs_counts = Counter(observed_pairs)
-    total_gen = len(observed_pairs)
+    # Count (a, b) tuples, not "a-b" strings: names may contain the separator.
+    obs_counts = Counter(zip(it, it))
+    total_gen = sum(obs_counts.values())
 
     item_counts = Counter(my_list)
     n = len(my_list)
+    known = set(my_list)
+
+    def split(pair_str):
+        try:
+            return _utils.split_pair(pair_str, known)
+        except ValueError:
+            # Cell type absent from the singlets: plain split, as before.
+            a, b = pair_str.split('-')
+            return a, b
 
     def calculate_ratio(pair_str):
         try:
-            a, b = pair_str.split('-')
+            a, b = split(str(pair_str))
             p_a = item_counts[a] / n
             p_b = (item_counts[b] - (1 if a == b else 0)) / (n - 1)
             expected = p_a * p_b * total_gen
-            observed = obs_counts.get(pair_str, 0)
+            observed = obs_counts.get((a, b), 0)
             return (observed + pseudocount) / (expected + pseudocount)
         except Exception:
             return 0.0
@@ -338,8 +310,7 @@ def get_PIC_BG_OEratios_DF(adata, annot_col, target_pairs, nreps=1000, njobs=10,
     return df
 # %%
 
-def get_spatial_radius_BG_OEratios_DF_old(adata, cluster_col, radius=40.0, n_permutations=1000):
-    
+def get_spatial_radius_BG_OEratios_DF(adata, cluster_col, radius=40.0, n_permutations=1000, seed=None):
     """
     Generate a null distribution of co-localization probabilities by label permutation.
 
@@ -362,6 +333,9 @@ def get_spatial_radius_BG_OEratios_DF_old(adata, cluster_col, radius=40.0, n_per
         radius used in ``compute_radius_colocalization_matrix``.
     n_permutations : int, default 1000
         Number of label-permutation replicates to generate.
+    seed : int or None, default None
+        Seed for reproducible permutations. ``None`` draws from NumPy's global
+        random state (``np.random.seed`` applies), as before.
 
     Returns
     -------
@@ -390,149 +364,32 @@ def get_spatial_radius_BG_OEratios_DF_old(adata, cluster_col, radius=40.0, n_per
     ...     ...
     ... )
     """
+    from .coloc import _radius_graph
 
-    coords = adata.obsm['spatial']
-    # 1. Pre-calculate the neighbors to save time during shuffling
-    nbrs = NearestNeighbors(radius=radius, algorithm='kd_tree').fit(coords)
-    adj_list = nbrs.radius_neighbors(coords, return_distance=False)
-
-    categories = adata.obs[cluster_col].cat.categories
-    n_clusters = len(categories)
-    cluster_to_idx = {cat: i for i, cat in enumerate(categories)}
-    
-    # Store results for each permutation
-    null_distributions = []
-
-    print(f"Generating {n_permutations} permutations...")
-    for _ in range(n_permutations):
-        # 2. Shuffle the labels
-        shuffled_labels = adata.obs[cluster_col].sample(frac=1).values
-        
-        # 3. Compute interactions on the shuffled graph
-        mat = np.zeros((n_clusters, n_clusters))
-        for i, neighbors in enumerate(adj_list):
-            row = cluster_to_idx[shuffled_labels[i]]
-            for nb in neighbors:
-                if i == nb: continue
-                col = cluster_to_idx[shuffled_labels[nb]]
-                mat[row, col] += 1
-        
-        # Symmetrize and normalize as in the observed calculation
-        mat = (mat + mat.T) / 2
-        if mat.sum() > 0:
-            mat = mat / mat.sum()
-            
-        # Flatten to a Series where index is 'CT1_CT2' to match your OvsE function
-        flat_probs = []
-        for i, ct1 in enumerate(categories):
-            for j, ct2 in enumerate(categories):
-                flat_probs.append(mat[i, j])
-        
-        null_distributions.append(flat_probs)
-
-    # Create the testDistribution_df (rows = permutations, columns = cell type pairs)
-    colnames = [f"{c1}-{c2}" for c1 in categories for c2 in categories]
-    return pd.DataFrame(null_distributions, columns=colnames)
-
-# %%
-
-def get_spatial_radius_BG_OEratios_DF(adata, cluster_col, radius=40.0, n_permutations=1000):
-    """
-    Optimized version of get_spatial_radius_BG_OEratios_DF using sparse matrix multiplication.
-    
-    Generate a null distribution of co-localization probabilities by label permutation.
-
-    The spatial graph is built once and held fixed. Cell type labels are then
-    randomly shuffled ``n_permutations`` times, and the radius-based co-localization
-    matrix is recomputed for each permutation. The resulting distribution can be used
-    to test whether observed co-localization probabilities deviate significantly from
-    what is expected under spatial randomness (see ``nichesphere.coloc.OvsE_coloc_test_adjPval``).
-
-    Parameters
-    ----------
-    adata : anndata.AnnData
-        Spatial AnnData object. Must contain cell centroid coordinates in
-        ``adata.obsm['spatial']`` and a categorical cluster annotation column in
-        ``adata.obs``.
-    cluster_col : str
-        Name of the categorical column in ``adata.obs`` containing cluster labels.
-    radius : float, default 40.0
-        Spatial radius used to define the neighborhood graph. Should match the
-        radius used in ``compute_radius_colocalization_matrix``.
-    n_permutations : int, default 1000
-        Number of label-permutation replicates to generate.
-
-    Returns
-    -------
-    pd.DataFrame
-        DataFrame of shape (n_permutations, n_clusters²) containing the
-        null co-localization probabilities. Columns are named ``'{CT1}-{CT2}'``
-        for all cluster pairs (including same-cluster pairs), following the
-        convention expected by ``nichesphere.coloc.OvsE_coloc_test_adjPval``.
-        Rows correspond to individual permutation replicates.
-
-    Notes
-    -----
-    The spatial adjacency graph is computed once before permutation, so
-    runtime scales with ``n_permutations`` rather than re-fitting the
-    neighbor index each time.
-
-    Examples
-    --------
-    >>> bg_df = nichesphere.tl.get_spatial_radius_BG_OEratios_DF(
-    ...     adata, cluster_col='cell_type', radius=300.0, n_permutations=1000
-    ... )
-    >>> OvsE_df, stats = nichesphere.coloc.OvsE_coloc_test_adjPval(
-    ...     observedColocProbs=coloc.stack(),
-    ...     expectedColocProbs=bg_df.mean(),
-    ...     testDistribution_df=bg_df,
-    ...     ...
-    ... )
-    """
-    coords = adata.obsm['spatial']
-    
-    nbrs = NearestNeighbors(radius=radius, algorithm='kd_tree').fit(coords)
-    adj_list = nbrs.radius_neighbors(coords, return_distance=False)
-
-    n_cells = coords.shape[0]
-    indptr = [0]
-    indices = []
-    for neighbors in adj_list:
-        indices.extend(neighbors)
-        indptr.append(len(indices))
-    
-    data = np.ones(len(indices), dtype=np.float32)
-    A = csr_matrix((data, indices, indptr), shape=(n_cells, n_cells))
-    
-    A.setdiag(0)
-    A.eliminate_zeros()
+    coords = np.asarray(adata.obsm['spatial'])
+    # Neighbour graph built once (no self loops); only labels are permuted.
+    A = _radius_graph(coords, radius)
 
     cluster_labels = adata.obs[cluster_col].astype('category')
     categories = cluster_labels.cat.categories
     n_clusters = len(categories)
-    numeric_labels = cluster_labels.cat.codes.values
-
-    Y = np.zeros((n_cells, n_clusters), dtype=np.float32)
-    Y[np.arange(n_cells), numeric_labels] = 1.0
-    Y_sparse = csr_matrix(Y)
+    numeric_labels = np.asarray(cluster_labels.cat.codes)
+    permute = (np.random.permutation if seed is None
+               else np.random.default_rng(seed).permutation)
 
     null_distributions = []
     print(f"Generating {n_permutations} permutations (Vectorized)...")
 
     for _ in range(n_permutations):
-        shuffled_labels = np.random.permutation(numeric_labels)
-        
-        Y_shuff = np.zeros((n_cells, n_clusters), dtype=np.float32)
-        Y_shuff[np.arange(n_cells), shuffled_labels] = 1.0
-        Y_shuff_sparse = csr_matrix(Y_shuff)
+        # Cells without a label (code -1) are left out of every count.
+        Y = _utils.onehot(permute(numeric_labels), n_clusters)
+        mat = np.asarray((Y.T @ (A @ Y)).todense(), dtype=float)
 
-        mat = (Y_shuff_sparse.T @ A @ Y_shuff_sparse).toarray()
-        
         mat = (mat + mat.T) / 2.0
         total_sum = mat.sum()
         if total_sum > 0:
             mat = mat / total_sum
-            
+
         null_distributions.append(mat.flatten())
     colnames = [f"{c1}-{c2}" for c1 in categories for c2 in categories]
     return pd.DataFrame(null_distributions, columns=colnames)
@@ -614,18 +471,13 @@ def get_pairCatDFdir(niches_df):
     pairCatDFdir : pd.DataFrame
         dataframe of cell pairs and corresponding niche pairs
     """
-    pairsDir=[]
-    for ct in niches_df.cell[range(len(niches_df.cell))]:
-        for ct2 in niches_df.cell[range(len(niches_df.cell))]:
-            pairsDir.append(ct+'->'+ct2)
-    pairCatDFdir=pd.DataFrame(pairsDir, columns=['cell_pairs'])
-    
-    pairCatDFdir['niche_pairs']=''
-    for clust in np.sort(niches_df.niche.unique()):
-        pairCatDFdir.loc[[cellCatContained(pair=p, cellCat=niches_df.cell[niches_df.niche==clust]) for p in pairCatDFdir.cell_pairs], 'niche_pairs']=clust+'->'+clust
-
-    for comb in list(itertools.permutations(list(niches_df.niche.unique().sort_values()), 2)):
-        pairCatDFdir.loc[[(p.split('->')[0] in niches_df.cell[niches_df.niche==comb[0]]) & (p.split('->')[1] in niches_df.cell[niches_df.niche==comb[1]]) for p in pairCatDFdir.cell_pairs], 'niche_pairs']=comb[0]+'->'+comb[1]
+    cells = list(niches_df.cell)
+    niche_of = dict(zip(cells, niches_df.niche))
+    pairs = [(a, b) for a in cells for b in cells]
+    pairCatDFdir = pd.DataFrame({
+        'cell_pairs': [f"{a}->{b}" for a, b in pairs],
+        'niche_pairs': [f"{niche_of[a]}->{niche_of[b]}" for a, b in pairs],
+    })
 
     return pairCatDFdir
 #%%
@@ -671,13 +523,11 @@ def getColocFilter(pairCatDF, adj, oneCTints):
         Dataframe with cell type pairs in the form 'celltype->celltype' as index and a 'filter' column indicating which cell pairs 
         are differentially co-localized with a 1 (or 0 if they are not)
     """
-    colocFilt=pd.DataFrame(pairCatDF.cell_pairs, columns=['cell_pairs'], 
-                       index=pairCatDF.cell_pairs)
-    colocFilt['filter']=0
+    # adj[target, source] for every 'source->target' pair, in one pass
+    src_dst = [p.split('->') for p in pairCatDF.cell_pairs]
+    values = np.array([adj.loc[dst, src] for src, dst in src_dst])
+    colocFilt=pd.DataFrame({'filter': values}, index=pd.Index(pairCatDF.cell_pairs))
 
-    for i in pairCatDF.cell_pairs:
-        colocFilt.loc[i, 'filter']=adj.loc[i.split('->')[1],i.split('->')[0]]
-    
     colocFilt.loc[oneCTints, 'filter']=1
     colocFilt.loc[colocFilt['filter']>0, 'filter']=1
     colocFilt=pd.DataFrame(colocFilt['filter'], index=colocFilt.index, columns=['filter'])
